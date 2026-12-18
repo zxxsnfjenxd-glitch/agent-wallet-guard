@@ -153,3 +153,61 @@ class TestTypedData(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def swap_tokens(amount_in, to):
+    # swapExactTokensForTokens(amountIn, amountOutMin, path[], to, deadline)
+    return ("0x38ed1739" + word_uint(amount_in) + word_uint(0)
+            + word_uint(160) + word_addr(to) + word_uint(9999999999))
+
+class TestFailClosed(unittest.TestCase):
+    def v(self, t, p=POLICY): return evaluate(t, p)["verdict"]
+    def codes(self, t, p=POLICY): return {r["code"] for r in evaluate(t, p)["reasons"]}
+
+    def test_truncated_approve_denied(self):
+        self.assertIn("truncated_calldata", self.codes(tx(data="0x095ea7b3")))
+        self.assertEqual(self.v(tx(data="0x095ea7b3" + word_addr(BOB))), "deny")
+    def test_truncated_transfer_denied_even_if_token_allowlisted(self):
+        p = dict(POLICY, recipient_allowlist_only=True, allowed_recipients=[TOKEN])
+        self.assertEqual(self.v(tx(data="0xa9059cbb"), p), "deny")
+    def test_truncated_set_approval_for_all_denied(self):
+        self.assertEqual(self.v(tx(data="0xa22cb465" + word_addr(BOB))), "deny")
+    def test_odd_length_hex_malformed(self):
+        self.assertIn("malformed_calldata", self.codes(tx(data="0xa9059cb")))
+    def test_swap_recipient_denied(self):
+        self.assertIn("recipient_denied", self.codes(tx(data=swap_tokens(5, EVIL))))
+    def test_swap_amount_in_over_cap(self):
+        self.assertIn("token_amount_over_cap",
+                      self.codes(tx(data=swap_tokens(10**12, ALICE))))
+    def test_swap_small_to_alice_allowed_and_decoded(self):
+        r = evaluate(tx(data=swap_tokens(5, ALICE)), POLICY)
+        self.assertEqual(r["verdict"], "allow")
+        self.assertEqual(r["decoded"]["args"][3], ALICE)
+    def test_denylist_as_string_fails_closed(self):
+        p = dict(POLICY, denied_recipients=EVIL)  # typo: bare string
+        r = evaluate(tx(to=EVIL, value_wei=1), p)
+        self.assertEqual(r["verdict"], "deny")
+        self.assertIn("bad_policy", {x["code"] for x in r["reasons"]})
+    def test_invalid_denylist_entry_fails_closed(self):
+        p = dict(POLICY, denied_recipients=["0xZZZ"])
+        self.assertIn("bad_policy", self.codes(tx(to=ALICE, value_wei=1), p))
+    def test_bad_cap_fails_closed_not_crash(self):
+        p = dict(POLICY, max_value_wei_per_tx="lots")
+        self.assertEqual(self.v(tx(to=ALICE, value_wei=1), p), "deny")
+    def test_empty_policy_still_valid(self):
+        self.assertEqual(evaluate(tx(to=ALICE, value_wei=1), {})["verdict"], "allow")
+    def test_non_dict_tx_and_policy_denied_not_crash(self):
+        self.assertEqual(evaluate("nope", POLICY)["verdict"], "deny")
+        self.assertEqual(evaluate(tx(), "nope")["verdict"], "deny")
+    def test_bool_and_float_value_denied_hex_ok(self):
+        self.assertIn("bad_value", self.codes(tx(to=ALICE, value_wei=True)))
+        self.assertIn("bad_value", self.codes(tx(to=ALICE, value_wei=1.5)))
+        self.assertEqual(self.v(tx(to=ALICE, value_wei="0x10")), "allow")
+    def test_empty_known_permit_denied(self):
+        p = permit_single(); p["message"] = {}
+        r = evaluate_typed_data(p, POLICY, now=NOW)
+        self.assertEqual(r["verdict"], "deny")
+        self.assertIn("permit_entries_missing", {x["code"] for x in r["reasons"]})
+    def test_permit_details_wrong_type_denied(self):
+        p = permit_single(); p["message"]["details"] = "lots"
+        self.assertEqual(evaluate_typed_data(p, POLICY, now=NOW)["verdict"], "deny")

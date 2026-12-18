@@ -17,6 +17,15 @@ before signing:
   per-day native-value caps, token-amount caps, wrong chain, contract
   creation, opaque `multicall` / Universal Router `execute` batches, unknown
   selectors, malformed calldata, recipient/spender/function allowlists.
+- **Fail-closed input handling** (new in v0.3): truncated calldata for a
+  known selector (e.g. a bare `approve` selector with no spender/amount)
+  is denied instead of waved through; swap output recipients face the
+  same denylist/allowlist and amount-in cap as transfers; a malformed
+  policy (e.g. `denied_recipients` written as a bare string, an invalid
+  address entry, a non-integer cap) denies with `bad_policy` instead of
+  silently disabling the check; a recognized permit type with no
+  readable amount entries is denied; bool/float `value_wei` is rejected
+  (no silent truncation), hex-string values are accepted.
 - **Signature requests** (new in v0.2): Permit2 `PermitSingle` / `PermitBatch`
   / `PermitTransferFrom` / `PermitBatchTransferFrom` and EIP-2612 `Permit`
   typed data — unlimited amounts (incl. Permit2's uint160 max), amount caps
@@ -77,14 +86,14 @@ result = evaluate_typed_data(typed_data_dict, policy_dict)
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v   # 37 tests
+python3 -m unittest discover -s tests -v   # 52 tests
 ```
 
 ## Monetization / 路线
 
 This tool is free and open source (MIT). Planned sustainability, crypto-only:
 
-- **Donations in crypto** once published (address added at publish time;
+- **Donations in crypto** (addresses in the Support section below;
   no fiat, no KYC-based payout rails).
 - **Hosted policy-check API billed per check in USDC** (x402-style
   pay-per-call): same deterministic engine, managed policies, audit log of
@@ -99,7 +108,8 @@ Built with AI assistance (code, tests, and docs were AI-generated and then
 test-verified); disclosed here rather than hidden. Review the single source
 file yourself before putting it in front of a signer — it's short on purpose.
 
-Status: local draft v0.2.0, not yet published. MIT licensed.
+Status: v0.3.0 prepared locally (v0.2.0 was published on GitHub;
+v0.3.0). MIT licensed.
 
 ---
 
@@ -124,11 +134,24 @@ agent-wallet-guard 是给 AI agent 钱包用的**离线策略门**：agent 提�
 （不懂 decimals 和价格）。喂给它的必须是最终要签的那份 payload，
 agent 若能谎报 payload，门也救不了。
 
-变现路径：开源免费（MIT）+ 发布后接受**加密货币捐赠**（地址发布时添加，
+变现路径：开源免费（MIT）+ 接受**加密货币捐赠**（地址见下方捐赠支持，
 不走法币/KYC 通道）+ 计划做 **USDC 按次付费的托管策略检查 API**
 （x402 风格），本地 CLI 保持免费。
 
 披露：本项目由 AI 辅助生成代码、测试与文档，并经测试验证；在此明示。
 上签名器之前请自己审一遍源码——它故意写得很短。
 
-状态：本地草稿 v0.2.0，尚未发布。MIT 许可。
+状态：v0.3.0 已发布到 GitHub。MIT 许可。
+
+## Support / Donations 捐赠支持
+
+If this tool saved you time or money, a crypto tip is welcome — it
+funds further maintenance. / 如果这个工具帮你省了时间或钱，欢迎加密
+货币打赏，支持后续维护。
+
+- **USDC / USDT on Base** (EVM): `0xA1F1941506de0ba53f35EEF613EEB40AB5a38CAf`
+- **USDT on TRON (TRC-20)**: `TDu5so5PQ1myMa8BCm77onFMkUWFXh3ie2`
+
+Please double-check the chain before sending — funds sent on the
+wrong chain may be unrecoverable. / 发送前请核对链，错链转账可能
+无法找回。

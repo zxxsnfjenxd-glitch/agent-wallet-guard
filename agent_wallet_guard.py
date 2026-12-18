@@ -12,7 +12,7 @@ Exit codes: 0 = allow, 1 = warn (needs human), 2 = deny, 3 = bad input.
 import argparse, json, sys, time
 from datetime import datetime, timezone
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # selector -> (name, arg layout)  layout chars: a=address, u=uint256, b=bool
 SELECTORS = {
@@ -25,14 +25,19 @@ SELECTORS = {
     "0xd505accf": ("permit", "aauuuu"),          # EIP-2612 (owner,spender,value,deadline,v,r,s truncated view)
     "0xac9650d8": ("multicall", ""),              # opaque batch: always warn/deny per policy
     "0x3593564c": ("execute", ""),                # Universal Router: opaque
-    "0x12aa3caf": ("swapExactTokensForTokens", "uuaau"),
-    "0x38ed1739": ("swapExactTokensForTokens", "uuaau"),
-    "0x7ff36ab5": ("swapExactETHForTokens", "uaau"),
-    "0x18cbafe5": ("swapExactTokensForETH", "uuaau"),
+    "0x12aa3caf": ("swapExactTokensForTokens", "uuxau"),  # x = path[] offset word
+    "0x38ed1739": ("swapExactTokensForTokens", "uuxau"),
+    "0x7ff36ab5": ("swapExactETHForTokens", "uxau"),
+    "0x18cbafe5": ("swapExactTokensForETH", "uuxau"),
 }
 UNLIMITED = 1 << 255  # >= this is effectively infinite allowance
 PERMIT2_MAX_AMOUNT = (1 << 160) - 1  # Permit2 amounts are uint160; max == unlimited
 ZERO = "0x" + "0" * 40
+# selector -> (amount_in arg index or None, recipient arg index) for swaps.
+# The recipient is where swap output lands; it must face the same
+# denylist/allowlist as a transfer destination.
+SWAP_ARGS = {"0x12aa3caf": (0, 3), "0x38ed1739": (0, 3),
+             "0x18cbafe5": (0, 3), "0x7ff36ab5": (None, 2)}
 # primaryTypes whose message shape we understand well enough to judge
 KNOWN_TYPED_TYPES = {
     "PermitSingle", "PermitBatch",                    # Permit2 allowance permits
@@ -49,6 +54,68 @@ def norm_addr(a):
         return a
     return None
 
+def _as_int(v):
+    """int(v) for ints / decimal or 0x strings, else None. Bools rejected."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        try:
+            return int(v.strip(), 0)
+        except ValueError:
+            return None
+    return None
+
+
+def validate_policy(policy):
+    """Policy shape errors. A typo'd policy must fail closed, never
+    silently disable a check (e.g. denied_recipients written as a bare
+    string used to iterate its characters and match nothing)."""
+    if not isinstance(policy, dict):
+        return ["policy is not a JSON object"]
+    errors = []
+    for field in ("denied_recipients", "allowed_recipients"):
+        v = policy.get(field)
+        if v is None:
+            continue
+        if not isinstance(v, list):
+            errors.append(f"{field} must be a list of addresses")
+        else:
+            for a in v:
+                if norm_addr(a) is None:
+                    errors.append(f"{field} contains invalid address {a!r}")
+    chains = policy.get("allowed_chain_ids")
+    if chains is not None and (not isinstance(chains, list)
+                               or any(_as_int(c) is None for c in chains)):
+        errors.append("allowed_chain_ids must be a list of integers")
+    for field in ("max_value_wei_per_tx", "max_value_wei_per_day",
+                  "max_approval_amount", "max_token_amount_per_tx",
+                  "max_permit_ttl_seconds"):
+        v = policy.get(field)
+        if v is not None and (_as_int(v) is None or _as_int(v) < 0):
+            errors.append(f"{field} must be a non-negative integer")
+    fns = policy.get("allowed_functions")
+    if fns is not None and (not isinstance(fns, list)
+                            or any(not isinstance(f, str) for f in fns)):
+        errors.append("allowed_functions must be a list of function names")
+    for field in ("unknown_selector", "opaque_batch", "unknown_typed_data"):
+        if policy.get(field) not in (None, "allow", "warn", "deny"):
+            errors.append(f"{field} must be allow/warn/deny")
+    for field in ("deny_contract_creation", "recipient_allowlist_only",
+                  "spender_allowlist_only", "allow_unlimited_approval",
+                  "allow_set_approval_for_all"):
+        if field in policy and not isinstance(policy[field], bool):
+            errors.append(f"{field} must be true/false")
+    return errors
+
+
+def _addr_set(policy, field):
+    v = policy.get(field)
+    if not isinstance(v, list):
+        return set()
+    return {a for a in (norm_addr(x) for x in v) if a}
+
 
 def decode_calldata(data):
     """Return dict(name, selector, args) or None for plain transfer / junk."""
@@ -57,7 +124,7 @@ def decode_calldata(data):
     if not isinstance(data, str) or not data.startswith("0x"):
         return {"name": "malformed", "selector": None, "args": []}
     hexpart = data[2:].lower()
-    if len(hexpart) < 8 or any(c not in "0123456789abcdef" for c in hexpart):
+    if len(hexpart) < 8 or len(hexpart) % 2 or any(c not in "0123456789abcdef" for c in hexpart):
         return {"name": "malformed", "selector": None, "args": []}
     sel = "0x" + hexpart[:8]
     name, layout = SELECTORS.get(sel, ("unknown", ""))
@@ -72,13 +139,26 @@ def decode_calldata(data):
             args.append(int(word, 16) != 0)
         else:
             args.append(int(word, 16))
-    return {"name": name, "selector": sel, "args": args}
+    return {"name": name, "selector": sel, "args": args,
+            "truncated": bool(layout) and len(body) < len(layout) * 64}
 
 
 def evaluate(tx, policy, spent_today_wei=0):
     """tx/policy are dicts. Returns {verdict, reasons:[{code,severity,detail}], decoded}."""
     reasons = []
     def add(code, sev, detail): reasons.append({"code": code, "severity": sev, "detail": detail})
+    if not isinstance(tx, dict):
+        add("bad_tx", "deny", "tx is not a JSON object"); tx = {}
+    policy_errors = validate_policy(policy)
+    if not isinstance(policy, dict):
+        policy = {}
+    for err in policy_errors:
+        add("bad_policy", "deny", err + " (failing closed)")
+    spent = _as_int(spent_today_wei)
+    if spent is None or spent < 0:
+        add("bad_spent_today", "deny", f"spent_today_wei invalid: {spent_today_wei!r}")
+        spent = 0
+    spent_today_wei = spent
 
     to = norm_addr(tx.get("to")) if tx.get("to") else None
     if tx.get("to") and to is None:
@@ -86,30 +166,29 @@ def evaluate(tx, policy, spent_today_wei=0):
     if not tx.get("to"):
         add("contract_creation", "deny" if policy.get("deny_contract_creation", True) else "warn",
             "no `to`: contract creation by an agent is blocked by default")
-    value = tx.get("value_wei", tx.get("value", 0))
-    try:
-        value = int(value)
-    except (TypeError, ValueError):
-        add("bad_value", "deny", f"value not an integer: {value!r}"); value = 0
+    raw_value = tx.get("value_wei", tx.get("value", 0))
+    value = _as_int(raw_value)  # rejects bool/float (no silent truncation)
+    if value is None:
+        add("bad_value", "deny", f"value not an integer: {raw_value!r}"); value = 0
     if value < 0:
         add("bad_value", "deny", "negative value"); value = 0
 
     chains = policy.get("allowed_chain_ids")
-    if chains is not None and tx.get("chain_id") not in chains:
+    if isinstance(chains, list) and _as_int(tx.get("chain_id")) not in chains:
         add("chain_not_allowed", "deny", f"chain_id {tx.get('chain_id')} not in {chains}")
 
-    deny_to = {norm_addr(a) for a in policy.get("denied_recipients", [])}
-    allow_to = {norm_addr(a) for a in policy.get("allowed_recipients", [])}
+    deny_to = _addr_set(policy, "denied_recipients")
+    allow_to = _addr_set(policy, "allowed_recipients")
     if to and to in deny_to:
         add("recipient_denied", "deny", f"{to} is on the denylist")
     if to and policy.get("recipient_allowlist_only") and to not in allow_to:
         add("recipient_not_allowlisted", "deny", f"{to} not in allowed_recipients")
 
     cap = policy.get("max_value_wei_per_tx")
-    if cap is not None and value > int(cap):
+    if _as_int(cap) is not None and value > _as_int(cap):
         add("value_over_per_tx_cap", "deny", f"value {value} wei > per-tx cap {cap}")
     daily = policy.get("max_value_wei_per_day")
-    if daily is not None and spent_today_wei + value > int(daily):
+    if _as_int(daily) is not None and spent_today_wei + value > _as_int(daily):
         add("value_over_daily_cap", "deny",
             f"spent today {spent_today_wei} + {value} > daily cap {daily}")
 
@@ -119,6 +198,11 @@ def evaluate(tx, policy, spent_today_wei=0):
         allowed_fns = policy.get("allowed_functions")
         if name == "malformed":
             add("malformed_calldata", "deny", "calldata is not valid hex / too short")
+        elif decoded.get("truncated"):
+            # e.g. a bare approve selector: spender/amount unreadable, so
+            # the approval checks below would see None and wave it through.
+            add("truncated_calldata", "deny",
+                f"{name}() calldata is shorter than its argument layout")
         elif name == "unknown":
             sev = policy.get("unknown_selector", "warn")
             if sev in ("warn", "deny"):
@@ -144,7 +228,7 @@ def evaluate(tx, policy, spent_today_wei=0):
                 sev = "allow" if policy.get("allow_unlimited_approval") else "deny"
                 if sev == "deny":
                     add("unlimited_approval", "deny", f"{name} amount is effectively unlimited")
-            elif acap is not None and amount is not None and amount > int(acap):
+            elif _as_int(acap) is not None and amount is not None and amount > _as_int(acap):
                 add("approval_over_cap", "deny", f"{name} amount {amount} > cap {acap}")
         if name == "setApprovalForAll" and len(args) >= 2 and args[1] is True:
             if not policy.get("allow_set_approval_for_all"):
@@ -160,8 +244,19 @@ def evaluate(tx, policy, spent_today_wei=0):
             if policy.get("recipient_allowlist_only") and dest and dest not in allow_to:
                 add("recipient_not_allowlisted", "deny", f"token recipient {dest} not allowlisted")
             tcap = policy.get("max_token_amount_per_tx")
-            if tcap is not None and amt is not None and amt > int(tcap):
+            if _as_int(tcap) is not None and amt is not None and amt > _as_int(tcap):
                 add("token_amount_over_cap", "deny", f"token amount {amt} > cap {tcap}")
+        if decoded["selector"] in SWAP_ARGS:
+            amt_idx, dest_idx = SWAP_ARGS[decoded["selector"]]
+            dest = args[dest_idx] if len(args) > dest_idx else None
+            amt = args[amt_idx] if amt_idx is not None and len(args) > amt_idx else None
+            if dest in deny_to:
+                add("recipient_denied", "deny", f"swap recipient {dest} is on the denylist")
+            if policy.get("recipient_allowlist_only") and dest and dest not in allow_to:
+                add("recipient_not_allowlisted", "deny", f"swap recipient {dest} not allowlisted")
+            tcap = policy.get("max_token_amount_per_tx")
+            if _as_int(tcap) is not None and amt is not None and amt > _as_int(tcap):
+                add("token_amount_over_cap", "deny", f"swap amountIn {amt} > cap {tcap}")
 
     sevs = {r["severity"] for r in reasons}
     verdict = "deny" if "deny" in sevs else ("warn" if "warn" in sevs else "allow")
@@ -169,24 +264,13 @@ def evaluate(tx, policy, spent_today_wei=0):
     dec = None
     if decoded:
         dec = {"name": decoded["name"], "selector": decoded["selector"],
+               "truncated": bool(decoded.get("truncated")),
                "args": [str(a) if isinstance(a, int) and not isinstance(a, bool) else a
                         for a in decoded["args"]]}
     return {"verdict": verdict, "reasons": reasons, "decoded": dec,
             "checked_at": datetime.now(timezone.utc).isoformat()}
 
 
-def _as_int(v):
-    """int(v) for ints / decimal or 0x strings, else None. Bools rejected."""
-    if isinstance(v, bool):
-        return None
-    if isinstance(v, int):
-        return v
-    if isinstance(v, str):
-        try:
-            return int(v.strip(), 0)
-        except ValueError:
-            return None
-    return None
 
 
 def _permit_entries(primary, msg):
@@ -242,12 +326,17 @@ def evaluate_typed_data(payload, policy, now=None):
     msg = payload.get("message") if isinstance(payload.get("message"), dict) else {}
     primary = payload.get("primaryType")
 
-    deny_to = {norm_addr(a) for a in policy.get("denied_recipients", [])}
-    allow_to = {norm_addr(a) for a in policy.get("allowed_recipients", [])}
+    policy_errors = validate_policy(policy)
+    if not isinstance(policy, dict):
+        policy = {}
+    for err in policy_errors:
+        add("bad_policy", "deny", err + " (failing closed)")
+    deny_to = _addr_set(policy, "denied_recipients")
+    allow_to = _addr_set(policy, "allowed_recipients")
 
     chain_id = _as_int(domain.get("chainId"))
     chains = policy.get("allowed_chain_ids")
-    if chains is not None:
+    if isinstance(chains, list):
         if chain_id is None:
             add("chain_not_allowed", "deny", "typed-data domain has no chainId to verify")
         elif chain_id not in chains:
@@ -260,6 +349,11 @@ def evaluate_typed_data(payload, policy, now=None):
         add("verifying_contract_denied", "deny", f"verifyingContract {vc} is on the denylist")
 
     entries, spender, sig_deadline = _permit_entries(primary, msg)
+    if primary in KNOWN_TYPED_TYPES and not entries:
+        # A recognized permit shape with no readable amount entries
+        # (missing details/permitted/value) must not wave through.
+        add("permit_entries_missing", "deny",
+            f"{primary} message has no permit amount entries to judge")
     if primary not in KNOWN_TYPED_TYPES:
         sev = policy.get("unknown_typed_data", "warn")
         if sev in ("warn", "deny"):
@@ -289,21 +383,21 @@ def evaluate_typed_data(payload, policy, now=None):
                 if not policy.get("allow_unlimited_approval"):
                     add("unlimited_approval", "deny",
                         f"{primary or 'permit'} amount is effectively unlimited")
-            elif acap is not None and amount > int(acap):
+            elif _as_int(acap) is not None and amount > _as_int(acap):
                 add("approval_over_cap", "deny", f"permit amount {amount} > cap {acap}")
         if expiration is not None:
             if expiration <= now:
                 add("permit_expired", "warn", f"permit expiration {expiration} already passed")
-            elif max_ttl is not None and expiration - now > int(max_ttl):
+            elif _as_int(max_ttl) is not None and expiration - now > _as_int(max_ttl):
                 add("permit_ttl_too_long", "warn",
                     f"permit expires in {expiration - now}s > max_permit_ttl_seconds {max_ttl}")
-    if len(entries) > 1 and acap is not None and total > int(acap) \
+    if len(entries) > 1 and _as_int(acap) is not None and total > _as_int(acap) \
             and not any(r["code"] in ("approval_over_cap", "unlimited_approval") for r in reasons):
         add("approval_over_cap", "deny", f"batch permit total {total} > cap {acap}")
     if sig_deadline is not None:
         if sig_deadline <= now:
             add("permit_expired", "warn", f"sigDeadline {sig_deadline} already passed")
-        elif max_ttl is not None and sig_deadline - now > int(max_ttl):
+        elif _as_int(max_ttl) is not None and sig_deadline - now > _as_int(max_ttl):
             add("permit_ttl_too_long", "warn",
                 f"sigDeadline is {sig_deadline - now}s out > max_permit_ttl_seconds {max_ttl}")
 
@@ -329,6 +423,9 @@ def main(argv=None):
     p.add_argument("--spent-today-wei", type=int, default=0)
     p.add_argument("--version", action="version", version=f"agent-wallet-guard {__version__}")
     a = p.parse_args(argv)
+    if a.spent_today_wei < 0:
+        print(json.dumps({"verdict": "error", "error": "--spent-today-wei must be >= 0"}))
+        return 3
     try:
         path = a.tx or a.typed_data
         payload = json.load(sys.stdin if path == "-" else open(path))
