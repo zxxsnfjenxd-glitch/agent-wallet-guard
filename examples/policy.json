@@ -1,0 +1,17 @@
+{
+  "allowed_chain_ids": [
+    1,
+    8453
+  ],
+  "allowed_recipients": [],
+  "denied_recipients": [],
+  "max_approval_amount": 1000000000,
+  "max_permit_ttl_seconds": 2592000,
+  "max_token_amount_per_tx": 1000000000,
+  "max_value_wei_per_day": 300000000000000000,
+  "max_value_wei_per_tx": 100000000000000000,
+  "opaque_batch": "warn",
+  "recipient_allowlist_only": false,
+  "unknown_selector": "warn",
+  "unknown_typed_data": "warn"
+}
